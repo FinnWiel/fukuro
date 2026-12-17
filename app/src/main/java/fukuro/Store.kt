@@ -76,6 +76,7 @@ class Store(private val context: Context) {
         val DOWNLOAD_DIR = stringPreferencesKey("download_dir") // absolute path, blank = app storage
         val COVER_SIZE = stringPreferencesKey("cover_size") // "0".."4"
         val FAVORITES_TOP = booleanPreferencesKey("favorites_top")
+        val GROUP_LIBRARY_SERIES = booleanPreferencesKey("group_library_series")
         val SKIP_BACK = stringPreferencesKey("skip_back")     // seconds
         val SKIP_FORWARD = stringPreferencesKey("skip_forward")
         val OFFLINE_ONLY = booleanPreferencesKey("offline_only")   // chose to use the app without a server
@@ -112,6 +113,7 @@ class Store(private val context: Context) {
     val downloadDirFlow: Flow<String> = context.dataStore.data.map { it[K.DOWNLOAD_DIR] ?: "" }
     val coverSizeFlow: Flow<Int> = context.dataStore.data.map { it[K.COVER_SIZE]?.toIntOrNull() ?: 2 }
     val favoritesTopFlow: Flow<Boolean> = context.dataStore.data.map { it[K.FAVORITES_TOP] ?: false }
+    val groupLibrarySeriesFlow: Flow<Boolean> = context.dataStore.data.map { it[K.GROUP_LIBRARY_SERIES] ?: false }
     val skipBackFlow: Flow<Int> = context.dataStore.data.map { it[K.SKIP_BACK]?.toIntOrNull() ?: 10 }
     val skipForwardFlow: Flow<Int> = context.dataStore.data.map { it[K.SKIP_FORWARD]?.toIntOrNull() ?: 30 }
     val offlineOnlyFlow: Flow<Boolean> = context.dataStore.data.map { it[K.OFFLINE_ONLY] ?: false }
@@ -248,6 +250,7 @@ class Store(private val context: Context) {
     suspend fun setDownloadDir(v: String) = context.dataStore.edit { it[K.DOWNLOAD_DIR] = v }
     suspend fun setCoverSize(v: Int) = context.dataStore.edit { it[K.COVER_SIZE] = v.toString() }
     suspend fun setFavoritesTop(v: Boolean) = context.dataStore.edit { it[K.FAVORITES_TOP] = v }
+    suspend fun setGroupLibrarySeries(v: Boolean) = context.dataStore.edit { it[K.GROUP_LIBRARY_SERIES] = v }
     suspend fun setSkipBack(v: Int) = context.dataStore.edit { it[K.SKIP_BACK] = v.toString() }
     suspend fun setSkipForward(v: Int) = context.dataStore.edit { it[K.SKIP_FORWARD] = v.toString() }
     suspend fun setApiKey(v: String) = context.dataStore.edit { it[K.API_KEY] = v }

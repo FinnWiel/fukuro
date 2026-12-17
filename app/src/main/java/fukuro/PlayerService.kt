@@ -10,6 +10,8 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.cast.CastPlayer
+import androidx.media3.cast.RemoteCastPlayer
 import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -57,7 +59,8 @@ class PlayerService : MediaLibraryService() {
         const val BOOK_PREFIX = "book_"
     }
 
-    private lateinit var player: ExoPlayer
+    private lateinit var player: Player
+    private var castRelay: CastAudioRelay? = null
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val systemArtwork by lazy { SystemMediaArtwork(this) }
@@ -119,7 +122,7 @@ class PlayerService : MediaLibraryService() {
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(20_000, 60_000, 500, 1_000)
             .build()
-        player = ExoPlayer.Builder(this)
+        val localPlayer = ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -132,6 +135,30 @@ class PlayerService : MediaLibraryService() {
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(30_000)
             .build()
+        val relay = CastAudioRelay(applicationContext, api.http)
+        player = try {
+            val remote = RemoteCastPlayer.Builder(this)
+                .setMediaItemConverter(relay)
+                .setSeekBackIncrementMs(10_000)
+                .setSeekForwardIncrementMs(30_000)
+                .build()
+            CastPlayer.Builder(this).setLocalPlayer(localPlayer).setRemotePlayer(remote)
+                .setTransferCallback { source, target ->
+                    try {
+                        CastPlayer.TransferCallback.DEFAULT.transferState(source, target)
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(
+                            this, "Could not transfer audio. Check the Wi-Fi connection.",
+                            android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }.build()
+                .also { castRelay = relay }
+        } catch (_: Exception) {
+            // Playback remains available on devices without Google Play services.
+            relay.close()
+            localPlayer
+        }
 
         // the session gets the scoped view, everything inside this service keeps using
         // the raw player (real per-file positions)
@@ -752,6 +779,7 @@ class PlayerService : MediaLibraryService() {
             MediaItem.Builder()
                 .setMediaId("$BOOK_PREFIX$itemId#${f.index}")
                 .setUri(uri)
+                .setMimeType(audioMimeType(f.metadata.filename))
                 .setMediaMetadata(
                     MediaMetadata.Builder()
                         .setTitle(meta.title ?: item.relPath)
@@ -767,6 +795,16 @@ class PlayerService : MediaLibraryService() {
                 )
                 .build()
         }
+    }
+
+    private fun audioMimeType(filename: String): String? = when (filename.substringAfterLast('.', "").lowercase()) {
+        "m4b", "m4a", "mp4" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "aac" -> "audio/aac"
+        "flac" -> "audio/flac"
+        "ogg", "oga", "opus" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        else -> null
     }
 
     private data class RestoredQueue(
@@ -1103,6 +1141,7 @@ class PlayerService : MediaLibraryService() {
         saveProgressOnTeardown() // the player is about to be released; read it while it lives
         session?.release()
         player.release()
+        castRelay?.close()
         systemArtwork.clear()
         super.onDestroy()
     }

@@ -37,8 +37,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.mediarouter.app.SystemOutputSwitcherDialogController
+import androidx.mediarouter.app.MediaRouteChooserDialog
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.framework.CastContext
 
 /**
  * The currently selected media route, kept live for as long as it is composed.
@@ -76,12 +78,35 @@ private fun rememberSelectedRoute(): MediaRouter.RouteInfo {
 }
 
 private fun openOutputPicker(context: android.content.Context) {
-    if (!SystemOutputSwitcherDialogController.showDialog(context)) {
-        // Android 8-10 do not expose the unified output panel to apps.
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+    val cast = runCatching { CastContext.getSharedInstance(context) }.getOrNull()
+    fun openDeviceOutput() {
+        if (!SystemOutputSwitcherDialogController.showDialog(context)) {
+            runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         }
     }
+    if (cast == null) {
+        openDeviceOutput()
+        return
+    }
+    val connected = cast.sessionManager.currentCastSession?.isConnected == true
+    val options = if (connected) arrayOf("Disconnect Google Cast", "Device audio output")
+        else arrayOf("Google Cast (Wi-Fi)", "Device audio output")
+    android.app.AlertDialog.Builder(context)
+        .setTitle("Audio output")
+        .setItems(options) { _, index ->
+            if (index == 1) openDeviceOutput()
+            else if (connected) cast.sessionManager.endCurrentSession(true)
+            else runCatching {
+                MediaRouteChooserDialog(context, R.style.FukuroCastDialogTheme).apply {
+                    setRouteSelector(requireNotNull(cast.mergedSelector))
+                    show()
+                }
+            }.onFailure {
+                android.widget.Toast.makeText(context, "Google Cast is unavailable", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
 }
 
 private fun routeIsRemote(route: MediaRouter.RouteInfo): Boolean =

@@ -38,26 +38,13 @@ private fun normalizedLibraryName(name: String?): String =
         .replace(Regex("\\p{M}+"), "")
         .uppercase(Locale.ROOT)
 
-private fun libraryLetter(name: String?): String =
+internal fun libraryLetter(name: String?): String =
     normalizedLibraryName(name).firstOrNull()?.takeIf { it in 'A'..'Z' }?.toString() ?: "#"
 
 internal fun libraryAlphabetKey(name: String?): String {
     val normalized = normalizedLibraryName(name)
     // Keep numbers, symbols, other scripts and missing names together under #.
     return (if (libraryLetter(name) == "#") "1" else "0") + normalized
-}
-
-internal fun libraryAlphabetSections(items: List<LibraryItem>, sortBy: String): Map<String, List<LibraryItem>> =
-    items.groupBy { libraryLetter(librarySortName(it, sortBy)) }
-
-internal fun libraryAlphabetPositions(sections: Map<String, List<LibraryItem>>): Map<String, Int> {
-    val positions = linkedMapOf<String, Int>()
-    var index = 1 // The library title and search occupy the first grid item.
-    sections.forEach { (letter, books) ->
-        positions[letter] = index
-        index += 1 + books.size // Section heading and books.
-    }
-    return positions
 }
 
 @Composable

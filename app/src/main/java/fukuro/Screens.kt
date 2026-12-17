@@ -1112,6 +1112,8 @@ fun LibraryScreen(
     val c = Fukuro.colors
     val state by vm.state.collectAsState()
     val favoritesTop by vm.store.favoritesTopFlow.collectAsState(initial = false)
+    val groupSeries by vm.store.groupLibrarySeriesFlow.collectAsState(initial = false)
+    var expandedSeries by remember { mutableStateOf<Set<String>>(emptySet()) }
     var query by remember { mutableStateOf("") }
     var sortBy by remember { mutableStateOf("author") }
     var filterBy by remember { mutableStateOf("all") }
@@ -1140,13 +1142,25 @@ fun LibraryScreen(
     val activeFilters = (if (filterBy != "all") 1 else 0) + (if (sortBy != "author") 1 else 0)
     // Favorites on top divides the list into two groups, so a single alphabetical
     // index would no longer describe the order of the grid.
-    val alphabetSections = remember(sorted, sortBy, favoritesTop, state.favorites) {
+    val groups = remember(sorted, groupSeries) { libraryGroups(sorted, groupSeries) }
+    val alphabetSections = remember(groups, sortBy, favoritesTop, state.favorites) {
         if (sortBy !in setOf("author", "title", "narrator") ||
             (favoritesTop && sorted.any { it.id in state.favorites } &&
                 sorted.any { it.id !in state.favorites })
-        ) emptyMap() else libraryAlphabetSections(sorted, sortBy)
+        ) emptyMap() else groups.groupBy { libraryLetter(librarySortName(it.first, sortBy)) }
     }
-    val alphabetPositions = remember(alphabetSections) { libraryAlphabetPositions(alphabetSections) }
+    val alphabetPositions = remember(alphabetSections, expandedSeries) {
+        var index = 1
+        buildMap {
+            alphabetSections.forEach { (letter, entries) ->
+                put(letter, index++)
+                entries.forEach { entry ->
+                    index++
+                    if (entry.seriesKey != null && entry.seriesKey in expandedSeries) index += entry.books.size
+                }
+            }
+        }
+    }
     val showAlphabet = alphabetPositions.isNotEmpty()
     val activeLetter by remember(gridState, alphabetPositions) {
         derivedStateOf {
@@ -1271,7 +1285,7 @@ fun LibraryScreen(
                         }
                     }
                     if (showAlphabet) {
-                        alphabetSections.forEach { (letter, books) ->
+                        alphabetSections.forEach { (letter, entries) ->
                             item(key = "library-letter-$letter", span = { GridItemSpan(maxLineSpan) }) {
                                 Text(
                                     letter,
@@ -1280,10 +1294,14 @@ fun LibraryScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                 )
                             }
-                            items(books, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
+                            libraryGroupItems(entries, expandedSeries, { key ->
+                                expandedSeries = if (key in expandedSeries) expandedSeries - key else expandedSeries + key
+                            }, vm, state, onOpenBook)
                         }
                     } else {
-                        items(sorted, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
+                        libraryGroupItems(groups, expandedSeries, { key ->
+                            expandedSeries = if (key in expandedSeries) expandedSeries - key else expandedSeries + key
+                        }, vm, state, onOpenBook)
                     }
                 }
 
@@ -1310,7 +1328,7 @@ fun LibraryScreen(
                     // sits just above the mini player, or in its place when there isn't one
                     modifier = Modifier.align(Alignment.BottomEnd)
                         .navigationBarsPadding()
-                        .padding(end = 16.dp, bottom = if (miniPlayerVisible) 124.dp else 66.dp)
+                        .padding(end = if (showAlphabet) 44.dp else 16.dp, bottom = if (miniPlayerVisible) 124.dp else 66.dp)
                 ) {
                     SmallFloatingActionButton(
                         onClick = { scope.launch { gridState.animateScrollToItem(0) } }
@@ -1373,6 +1391,17 @@ fun LibraryScreen(
                 Spacer(Modifier.height(20.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
+                        Text("Group series", style = FukuroType.rowTitle, color = c.onBackground)
+                        SectionCaption("Show books from the same series together")
+                    }
+                    Switch(
+                        checked = groupSeries,
+                        onCheckedChange = { on -> scope.launch { vm.store.setGroupLibrarySeries(on) } }
+                    )
+                }
+                Spacer(Modifier.height(20.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
                         Text("Favorites on top", style = FukuroType.rowTitle, color = c.onBackground)
                         SectionCaption("Applies everywhere, saved as a setting")
                     }
@@ -1381,6 +1410,42 @@ fun LibraryScreen(
                         onCheckedChange = { on -> scope.launch { vm.store.setFavoritesTop(on) } }
                     )
                 }
+            }
+        }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.grid.LazyGridScope.libraryGroupItems(
+    groups: List<LibraryGroup>,
+    expanded: Set<String>,
+    onToggle: (String) -> Unit,
+    vm: ShelfViewModel,
+    state: UiState,
+    onOpenBook: (String) -> Unit,
+) {
+    groups.forEach { group ->
+        val key = group.seriesKey
+        if (key == null) {
+            item(key = group.first.id) { BookGridCell(vm, group.first, state, onOpenBook) }
+        } else {
+            val isExpanded = key in expanded
+            item(key = "library-series-$key", span = { GridItemSpan(maxLineSpan) }) {
+                val data = remember(group, state.progress) {
+                    seriesRowData(AbsSeries(name = group.seriesName.orEmpty(), books = group.books), state.progress)
+                }
+                SeriesProgressRow(
+                    title = group.seriesName.orEmpty(),
+                    readCount = data.readCount,
+                    totalCount = data.total,
+                    nextUp = if (isExpanded) "Collapse series" else "Expand · ${data.nextUp}",
+                    cover = data.nextBookId?.let { vm.coverModel(it) },
+                    segments = data.segments,
+                    onClick = { onToggle(key) },
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+            if (isExpanded) {
+                items(group.books, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
             }
         }
     }
