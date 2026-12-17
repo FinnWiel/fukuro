@@ -1087,14 +1087,15 @@ private fun orderedLibraryItems(
         }
     }
     val ordered = when (sortBy) {
-        "author" -> filtered.sortedBy { it.media.metadata.authorName?.lowercase() ?: "￿" }
-        "narrator" -> filtered.sortedBy { it.media.metadata.narratorName?.lowercase() ?: "￿" }
+        "author", "narrator", "title" -> filtered.sortedWith(
+            compareBy<LibraryItem> { libraryAlphabetKey(librarySortName(it, sortBy)) }
+                .thenBy { libraryAlphabetKey(it.media.metadata.titleIgnorePrefix ?: it.media.metadata.title) }
+                .thenBy { it.id }
+        )
         "duration" -> filtered.sortedBy { it.media.duration }
         "added" -> filtered.sortedByDescending { it.addedAt }
         "progress" -> filtered.sortedByDescending { state.progress[it.id]?.progress ?: 0.0 }
-        else -> filtered.sortedBy {
-            (it.media.metadata.titleIgnorePrefix ?: it.media.metadata.title ?: "").lowercase()
-        }
+        else -> filtered
     }.let { if (descending) it.reversed() else it }
     return if (favoritesTop) ordered.sortedByDescending { it.id in state.favorites } else ordered
 }
@@ -1112,7 +1113,7 @@ fun LibraryScreen(
     val state by vm.state.collectAsState()
     val favoritesTop by vm.store.favoritesTopFlow.collectAsState(initial = false)
     var query by remember { mutableStateOf("") }
-    var sortBy by remember { mutableStateOf("title") }
+    var sortBy by remember { mutableStateOf("author") }
     var filterBy by remember { mutableStateOf("all") }
     var descending by remember { mutableStateOf(false) }
     var sheetOpen by remember { mutableStateOf(false) }
@@ -1122,7 +1123,7 @@ fun LibraryScreen(
     // Filtering and sorting can touch thousands of metadata fields. Running it during
     // composition blocks the tab animation, so calculate it on a worker thread.
     var sorted by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
-    val progressAffectsResults = filterBy == "completed" || filterBy == "inprogress" || sortBy == "progress"
+    val progressAffectsResults = filterBy == "finished" || filterBy == "reading" || filterBy == "unstarted" || sortBy == "progress"
     val favoritesAffectResults = filterBy == "favorites" || favoritesTop
     LaunchedEffect(
         state.allItems, state.downloadedIds, state.serverChecked, state.serverOnline,
@@ -1136,7 +1137,27 @@ fun LibraryScreen(
         }
     }
 
-    val activeFilters = (if (filterBy != "all") 1 else 0) + (if (sortBy != "title") 1 else 0)
+    val activeFilters = (if (filterBy != "all") 1 else 0) + (if (sortBy != "author") 1 else 0)
+    // Favorites on top divides the list into two groups, so a single alphabetical
+    // index would no longer describe the order of the grid.
+    val alphabetSections = remember(sorted, sortBy, favoritesTop, state.favorites) {
+        if (sortBy !in setOf("author", "title", "narrator") ||
+            (favoritesTop && sorted.any { it.id in state.favorites } &&
+                sorted.any { it.id !in state.favorites })
+        ) emptyMap() else libraryAlphabetSections(sorted, sortBy)
+    }
+    val alphabetPositions = remember(alphabetSections) { libraryAlphabetPositions(alphabetSections) }
+    val showAlphabet = alphabetPositions.isNotEmpty()
+    val activeLetter by remember(gridState, alphabetPositions) {
+        derivedStateOf {
+            if (gridState.firstVisibleItemIndex > 0 && !gridState.canScrollForward) {
+                alphabetPositions.keys.lastOrNull()
+            } else {
+                alphabetPositions.entries.lastOrNull { it.value <= gridState.firstVisibleItemIndex }?.key
+                    ?: alphabetPositions.keys.firstOrNull()
+            }
+        }
+    }
 
     Scaffold(containerColor = c.background) { pad ->
         PullToRefreshBox(
@@ -1150,7 +1171,7 @@ fun LibraryScreen(
                     columns = GridCells.Fixed(coverGridColumns(state.coverSize)),
                     contentPadding = PaddingValues(
                         start = FukuroDims.screenPadding - 4.dp,
-                        end = FukuroDims.screenPadding - 4.dp,
+                        end = FukuroDims.screenPadding - 4.dp + if (showAlphabet) 24.dp else 0.dp,
                         top = 10.dp,
                         bottom = chromeHeight,
                     ),
@@ -1249,7 +1270,35 @@ fun LibraryScreen(
                             }
                         }
                     }
-                    items(sorted, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
+                    if (showAlphabet) {
+                        alphabetSections.forEach { (letter, books) ->
+                            item(key = "library-letter-$letter", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    letter,
+                                    style = FukuroType.rowTitle,
+                                    color = c.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                            items(books, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
+                        }
+                    } else {
+                        items(sorted, key = { it.id }) { book -> BookGridCell(vm, book, state, onOpenBook) }
+                    }
+                }
+
+                if (showAlphabet) {
+                    LibraryAlphabetRail(
+                        positions = alphabetPositions,
+                        activeLetter = activeLetter,
+                        onLetterSelected = { letter ->
+                            alphabetPositions[letter]?.let { index ->
+                                scope.launch { gridState.scrollToItem(index) }
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                            .padding(end = 4.dp, bottom = chromeHeight / 2),
+                    )
                 }
 
                 // back to top, once the search bar is well out of sight
@@ -1279,7 +1328,7 @@ fun LibraryScreen(
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 32.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SectionTitle("Sort & filter", Modifier.weight(1f))
-                    TextButton(onClick = { sortBy = "title"; filterBy = "all"; descending = false }, shape = FukuroButtonShape) {
+                    TextButton(onClick = { sortBy = "author"; filterBy = "all"; descending = false }, shape = FukuroButtonShape) {
                         Text("Reset", color = c.accent)
                     }
                 }
