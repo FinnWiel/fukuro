@@ -638,7 +638,7 @@ class PlayerService : MediaLibraryService() {
                 sessionId, itemId, listenTitle, listenAuthor, listenStartedAt, elapsed,
                 listenLibraryId, listenDuration, listenStartTime, bookPositionSec(),
             )
-            if (syncRemote && !LocalLibrary.isLocal(itemId)) runCatching { api.syncListeningSessions() }
+            if (syncRemote && !LocalLibrary.isLocal(itemId)) runCatching { api.syncListeningSessions(refreshStats = false) }
         }
         if (!player.isPlaying) {
             listenSessionId = null

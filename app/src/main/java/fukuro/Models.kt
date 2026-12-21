@@ -337,6 +337,7 @@ data class LocalListeningSession(
     val duration: Double = 0.0,
     val startTime: Double = 0.0,
     val currentTime: Double = 0.0,
+    val dailySeconds: Map<String, Double> = emptyMap(),
 )
 
 @Serializable

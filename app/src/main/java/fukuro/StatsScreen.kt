@@ -67,6 +67,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -98,8 +99,7 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
     val completionDates by vm.store.completionDatesFlow.collectAsState(initial = emptyMap())
     val cachedServerStats by vm.store.serverListeningStatsFlow.collectAsState(initial = null)
     val cachedServerSessions by vm.store.serverListeningSessionsFlow.collectAsState(initial = emptyList())
-    var liveServerStats by remember { mutableStateOf<ListeningStats?>(null) }
-    var liveServerSessions by remember { mutableStateOf<List<ListeningSession>?>(null) }
+    val serverHistoryComplete by vm.store.serverListeningHistoryCompleteFlow.collectAsState(initial = false)
     var loading by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
     var refreshRequest by remember { mutableStateOf(0) }
@@ -111,16 +111,19 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
             return@LaunchedEffect
         }
         while (true) {
-            loading = pullRefreshing || (liveServerStats == null && cachedServerStats == null)
+            loading = pullRefreshing || cachedServerStats == null
             loadFailed = false
             try {
-                val stats = vm.api.listeningStats()
-                // A wider history is needed for yearly author/series totals. Only five
-                // sessions are ever rendered in the Recent Sessions section below.
-                val sessions = vm.api.listeningSessions(1000)
-                liveServerStats = stats
-                liveServerSessions = sessions
-                vm.store.cacheServerListeningStats(stats, sessions)
+                vm.api.refreshListeningStats()
+                try {
+                    vm.api.syncListeningSessions()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Uploads can be retried later. Account history is still available.
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 loadFailed = true
             } finally {
@@ -131,14 +134,12 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
         }
     }
 
-    val serverStats = liveServerStats ?: cachedServerStats
-    val serverSessions = liveServerSessions ?: cachedServerSessions
+    val serverStats = cachedServerStats
+    val serverSessions = cachedServerSessions
 
-    val allDays = remember(serverStats, localDays) {
-        buildMap<String, Double> {
-            serverStats?.days?.forEach { (day, seconds) -> put(day, seconds) }
-            localDays.forEach { (day, seconds) -> put(day, (get(day) ?: 0.0) + seconds) }
-        }
+    val allDays = remember(serverStats, serverSessions, localDays, localSessions, serverHistoryComplete) {
+        mergeListeningDays(serverStats?.days.orEmpty(), serverSessions, localDays, localSessions,
+            completeServerHistory = serverHistoryComplete)
     }
     val sessions = remember(serverSessions, localSessions, state.allItems) {
         val remote = serverSessions.map {
@@ -158,7 +159,9 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
         val local = localSessions.map {
             DisplaySession(it.id, it.itemId, it.title, it.author, it.timeListening, it.startedAt, it.updatedAt)
         }
-        (remote + local).distinctBy { it.id }.sortedByDescending { it.updatedAt }
+        (remote + local).groupBy { it.id }.values.map { versions ->
+            versions.maxBy { it.seconds }
+        }.sortedByDescending { it.updatedAt }
     }
 
     var period by remember { mutableStateOf(StatsPeriod.WEEK) }
@@ -177,34 +180,30 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
     val chartDays = selectedDays.mapValues { (_, seconds) ->
         seconds.takeIf(::isActiveListening) ?: 0.0
     }
-    val finishedProgress = state.progress.values.filter { progress ->
-        progress.isFinished && epochDay(progress.lastUpdate)?.let { inPeriod(it, period, today) } == true
+    val recordedCompletions = remember(completionDates, state.progress, state.serverProgress) {
+        val dates = completionDates.toMutableMap()
+        state.progress.values.forEach { progress ->
+            if (progress.isFinished && progress.lastUpdate > 0L) dates.putIfAbsent(progress.libraryItemId, progress.lastUpdate)
+        }
+        state.serverProgress.values.forEach { progress ->
+            if (!progress.isFinished) dates.remove(progress.libraryItemId)
+        }
+        dates
     }
-    val completedItems = finishedProgress.mapNotNull { progress ->
-        state.allItems.firstOrNull { it.id == progress.libraryItemId }
+    val completedInPeriod = recordedCompletions.filterValues { date ->
+        epochDay(date)?.let { inPeriod(it, period, today) } == true
     }
-    val finished = completedItems.size
+    val completedItems = state.allItems.filter { it.id in completedInPeriod }
+    val finished = completedInPeriod.size
     // Reading progress is a lifetime total, so it ignores the period chips.
-    val allTimeCompleted = state.progress.values
-        .filter { it.isFinished }
-        .mapNotNull { p -> state.allItems.firstOrNull { it.id == p.libraryItemId } }
+    val completedIds = recordedCompletions.keys + state.progress.values.filter { it.isFinished }.map { it.libraryItemId }
+    val allTimeCompleted = state.allItems.filter { it.id in completedIds }
     val allTimeCompletedSeconds = allTimeCompleted.sumOf { it.media.duration }
     LaunchedEffect(state.progress, state.serverProgress) {
         vm.store.syncCompletionDates(state.progress.values, state.serverProgress.values)
     }
-    val completionsByDate = remember(completionDates, state.progress, state.serverProgress) {
-        val currentDates = completionDates.toMutableMap()
-        state.progress.values.forEach { progress ->
-            if (progress.isFinished && progress.lastUpdate > 0L) {
-                currentDates.putIfAbsent(progress.libraryItemId, progress.lastUpdate)
-            }
-        }
-        state.serverProgress.values.forEach { progress ->
-            if (!progress.isFinished) {
-                currentDates.remove(progress.libraryItemId)
-            }
-        }
-        currentDates.values.asSequence()
+    val completionsByDate = remember(recordedCompletions) {
+        recordedCompletions.values.asSequence()
             .mapNotNull(::epochDay)
             .groupingBy { it }
             .eachCount()
@@ -265,8 +264,8 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
                     EmptyStats("Start listening in Fukuro to build your stats. Sign in to include your Audiobookshelf history.")
                 } else if (!state.serverOnline && allDays.isEmpty()) item {
                     EmptyStats("Connect to your Audiobookshelf server to load listening history.")
-                } else if (loadFailed && allDays.isEmpty()) item {
-                    EmptyStats("Listening history could not be loaded. Your local stats will still be recorded.")
+                } else if (loadFailed) item {
+                    EmptyStats("Audiobookshelf history could not be refreshed. Showing saved listening stats.")
                 }
 
             item {
@@ -301,7 +300,7 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
                 SectionCaption("All time")
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SummaryTile(allTimeCompleted.size.toString(), "Books completed", Modifier.weight(1f))
+                    SummaryTile(completedIds.size.toString(), "Books completed", Modifier.weight(1f))
                     SummaryTile(formatDuration(allTimeCompletedSeconds), "Story completed", Modifier.weight(1f))
                 }
             }
