@@ -99,9 +99,10 @@ class Store(private val context: Context) {
         val FAVORITES = stringPreferencesKey("favorites") // csv of item ids
         val CUSTOM_SHELF = stringPreferencesKey("custom_shelf") // json ordered mixed entries
         val LISTENING_DAYS = stringPreferencesKey("listening_days") // json {yyyy-MM-dd: seconds}
-        val LISTENING_SESSIONS = stringPreferencesKey("listening_sessions") // most recent local sessions
+        val LISTENING_SESSIONS = stringPreferencesKey("listening_sessions")
         val SERVER_LISTENING_STATS = stringPreferencesKey("server_listening_stats")
         val SERVER_LISTENING_SESSIONS = stringPreferencesKey("server_listening_sessions")
+        val SERVER_LISTENING_HISTORY_COMPLETE = booleanPreferencesKey("server_listening_history_complete")
         val RECOMMENDATION_FEEDBACK = stringPreferencesKey("recommendation_feedback")
         val RECOMMENDATION_EXCLUDED_TAGS = stringPreferencesKey("recommendation_excluded_tags")
         val RECOMMENDATION_LANGUAGE = stringPreferencesKey("recommendation_language")
@@ -361,12 +362,51 @@ class Store(private val context: Context) {
         } ?: emptyList()
     }
 
+    val serverListeningHistoryCompleteFlow: Flow<Boolean> = context.dataStore.data.map {
+        it[K.SERVER_LISTENING_HISTORY_COMPLETE] ?: false
+    }
+
     suspend fun cacheServerListeningStats(
         stats: ListeningStats,
-        sessions: List<ListeningSession>,
+        sessions: List<ListeningSession>?,
     ) = context.dataStore.edit { prefs ->
         prefs[K.SERVER_LISTENING_STATS] = statsJson.encodeToString(stats)
-        prefs[K.SERVER_LISTENING_SESSIONS] = statsJson.encodeToString(sessions)
+        val history = sessions ?: prefs[K.SERVER_LISTENING_SESSIONS]?.let {
+            runCatching { statsJson.decodeFromString<List<ListeningSession>>(it) }.getOrDefault(emptyList())
+        }.orEmpty()
+        val mergedHistory = (history + stats.recentSessions).groupBy { it.id }.values.map { versions ->
+            versions.maxBy { it.updatedAt }
+        }.sortedByDescending { it.updatedAt }
+        prefs[K.SERVER_LISTENING_SESSIONS] = statsJson.encodeToString(mergedHistory)
+        prefs[K.SERVER_LISTENING_HISTORY_COMPLETE] = sessions != null
+
+        // Reconcile acknowledged amounts against the UUIDs that actually exist on ABS.
+        // This recovers a local session that was marked synced but is missing from account history.
+        if (sessions != null) {
+            val remoteById = mergedHistory.associateBy { it.id }
+            val local = prefs[K.LISTENING_SESSIONS]?.let {
+                statsJson.decodeFromString<List<LocalListeningSession>>(it)
+            }.orEmpty()
+            val days = prefs[K.LISTENING_DAYS]?.let {
+                statsJson.decodeFromString<Map<String, Double>>(it)
+            }.orEmpty().toMutableMap()
+            val zone = ZoneId.systemDefault()
+            val updated = local.map { session ->
+                if (LocalLibrary.isLocal(session.itemId)) return@map session
+                val observed = (remoteById[session.id]?.timeListening ?: 0.0)
+                    .coerceIn(0.0, session.timeListening)
+                if (observed == session.syncedTimeListening) return@map session
+                val before = session.remainingDays(session.syncedTimeListening, zone)
+                val after = session.remainingDays(observed, zone)
+                after.forEach { (day, seconds) ->
+                    val delta = seconds - (before[day] ?: 0.0)
+                    days[day] = ((days[day] ?: 0.0) + delta).coerceAtLeast(0.0)
+                }
+                session.copy(syncedTimeListening = observed)
+            }
+            prefs[K.LISTENING_SESSIONS] = statsJson.encodeToString(updated)
+            prefs[K.LISTENING_DAYS] = statsJson.encodeToString(days.filterValues { it > 0.0 })
+        }
     }
 
     /** Adds real elapsed playback time to a day and to one resumable local session. */
@@ -407,10 +447,14 @@ class Store(private val context: Context) {
                 duration = duration.takeIf { it > 0.0 } ?: old?.duration ?: 0.0,
                 startTime = old?.startTime ?: startTime,
                 currentTime = currentTime,
+                dailySeconds = old?.recordedDays(ZoneId.systemDefault()).orEmpty().let { recorded ->
+                    recorded + (day to ((recorded[day] ?: 0.0) + seconds))
+                },
             )
             if (index >= 0) sessions[index] = updated else sessions.add(0, updated)
+            // Retain every local session, including acknowledged and local-only books.
             prefs[K.LISTENING_SESSIONS] = Json.encodeToString(
-                sessions.sortedByDescending { it.updatedAt }.take(200)
+                sessions.sortedByDescending { it.updatedAt }
             )
         }
     }
@@ -468,10 +512,14 @@ class Store(private val context: Context) {
                     .coerceAtMost(session.timeListening)
                 val delta = (newSynced - session.syncedTimeListening).coerceAtLeast(0.0)
                 if (delta > 0.0) {
-                    val day = Instant.ofEpochMilli(session.startedAt).atZone(ZoneId.systemDefault())
-                        .toLocalDate().toString()
-                    days[day] = ((days[day] ?: 0.0) - delta).coerceAtLeast(0.0)
-                    if (days[day] == 0.0) days.remove(day)
+                    val zone = ZoneId.systemDefault()
+                    val before = session.remainingDays(session.syncedTimeListening, zone)
+                    val after = session.remainingDays(newSynced, zone)
+                    before.forEach { (day, seconds) ->
+                        val synced = (seconds - (after[day] ?: 0.0)).coerceAtLeast(0.0)
+                        days[day] = ((days[day] ?: 0.0) - synced).coerceAtLeast(0.0)
+                        if (days[day] == 0.0) days.remove(day)
+                    }
                 }
                 session.copy(syncedTimeListening = newSynced)
             }

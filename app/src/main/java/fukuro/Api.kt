@@ -1,6 +1,9 @@
 package fukuro
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -53,6 +56,7 @@ class AbsApi(private val store: Store) {
     }
 
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    private val listeningSyncLock = Mutex()
     private val jsonType = "application/json".toMediaType()
 
     class ApiException(val code: Int, message: String) : Exception(message)
@@ -249,21 +253,33 @@ class AbsApi(private val store: Store) {
     suspend fun listeningStats(): ListeningStats =
         json.decodeFromString(raw("GET", "/api/me/listening-stats"))
 
-    suspend fun listeningSessions(limit: Int = 100): List<ListeningSession> =
-        json.decodeFromString<ListeningSessionsResponse>(
-            raw("GET", "/api/me/listening-sessions?itemsPerPage=$limit&page=0")
-        ).sessions
+    /** Fetch the entire account history; ABS returns listening sessions in pages. */
+    suspend fun listeningSessions(pageSize: Int = 1000): List<ListeningSession> {
+        val history = linkedMapOf<String, ListeningSession>()
+        var page = 0
+        while (true) {
+            val response = json.decodeFromString<ListeningSessionsResponse>(
+                raw("GET", "/api/me/listening-sessions?itemsPerPage=$pageSize&page=$page")
+            )
+            if (response.sessions.isEmpty()) break
+            response.sessions.forEach { session -> history[session.id] = session }
+            page++
+            if (response.total > 0 && page.toLong() * pageSize >= response.total) break
+            if (response.total == 0 && response.sessions.size < pageSize) break
+        }
+        return history.values.toList()
+    }
 
     /**
      * Pushes Fukuro's durable local-session queue into ABS. The endpoint upserts by UUID,
      * so sending the full cumulative session is retry-safe and historical sessions only
      * contribute the difference once.
      */
-    suspend fun syncListeningSessions() {
+    suspend fun syncListeningSessions(refreshStats: Boolean = true): Unit = listeningSyncLock.withLock {
         val pending = store.listeningSessionsForSync().filter {
             !LocalLibrary.isLocal(it.itemId) && it.timeListening > it.syncedTimeListening + 0.01
         }
-        if (pending.isEmpty()) return
+        if (pending.isEmpty()) return@withLock
 
         val userId = me().id
         val needsLookup = pending.any { it.libraryId.isBlank() || it.duration <= 0.0 }
@@ -275,7 +291,7 @@ class AbsApi(private val store: Store) {
 
         val localProgress = store.localProgress()
         // Keep each request comfortably below ABS/Express's JSON body limit. Historical
-        // queues can contain 200 sessions, while the official clients also batch them.
+        // queues can contain many sessions after extended offline listening.
         pending.chunked(25).forEach { batch ->
             val sent = mutableMapOf<String, Double>()
             val sessions = buildJsonArray {
@@ -335,9 +351,24 @@ class AbsApi(private val store: Store) {
             }.toMap()
             store.markListeningSessionsSynced(acknowledged)
         }
-        runCatching {
-            store.cacheServerListeningStats(listeningStats(), listeningSessions(1000))
+        if (refreshStats) refreshListeningStatsLocked()
+    }
+
+    /** Cache account totals even if the session history request fails. */
+    suspend fun refreshListeningStats(): Unit = listeningSyncLock.withLock {
+        refreshListeningStatsLocked()
+    }
+
+    private suspend fun refreshListeningStatsLocked() {
+        val sessions = try {
+            listeningSessions()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
+        val stats = listeningStats()
+        store.cacheServerListeningStats(stats, sessions)
     }
 
     suspend fun updateProgress(itemId: String, currentTime: Double, duration: Double) {
