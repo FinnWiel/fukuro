@@ -1236,10 +1236,19 @@ private fun Scrubber(
             .then(
                 if (!enabled) Modifier else Modifier.pointerInput(Unit) {
                     awaitEachGesture {
-                        // The track owns the gesture from touch-down. Waiting for horizontal
-                        // slop lets diagonal drags scroll or dismiss the player instead.
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
+                        val down = awaitFirstDown()
+                        // Compose can extend small hit targets beyond their layout bounds.
+                        // A scroll that starts beside the track must stay with the list.
+                        if (down.position.x !in 0f..size.width.toFloat() ||
+                            down.position.y !in 0f..size.height.toFloat()
+                        ) return@awaitEachGesture
+
+                        // Recognize horizontal intent before the list reaches its vertical
+                        // touch slop. Allow some diagonal movement, but leave vertical
+                        // drags unconsumed so scrolling over the track cannot seek.
+                        val scrollSlop = viewConfiguration.touchSlop
+                        val scrubSlop = scrollSlop / 2f
+                        var scrubbing = false
                         val scrub = latestScrub
                         val commit = latestScrubEnd
                         val cancel = latestScrubCancel
@@ -1252,11 +1261,29 @@ private fun Scrubber(
                         }
 
                         try {
-                            update(down.position.x)
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (change.isConsumed) break
+                                if (!scrubbing) {
+                                    val delta = change.position - down.position
+                                    val horizontal = abs(delta.x)
+                                    val vertical = abs(delta.y)
+                                    if (horizontal >= scrubSlop && horizontal >= vertical / 2f) {
+                                        scrubbing = true
+                                    } else if (vertical >= scrollSlop || !change.pressed) {
+                                        // A stationary tap inside the track is intentional.
+                                        if (!change.pressed && horizontal < scrubSlop && vertical < scrubSlop) {
+                                            change.consume()
+                                            update(change.position.x)
+                                            localFrac?.let(commit)
+                                            released = true
+                                        }
+                                        break
+                                    } else {
+                                        continue
+                                    }
+                                }
                                 change.consume()
                                 update(change.position.x)
                                 if (!change.pressed) {
