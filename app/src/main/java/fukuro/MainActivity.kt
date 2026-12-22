@@ -487,23 +487,25 @@ fun AppNav(
             enter = slideInVertically(tween(220)) { it },
             exit = slideOutVertically(tween(160)) { it },
         ) {
-            PlayerScreen(
-                vm, controller,
-                itemId = sheetItem?.takeIf { it != SHEET_CURRENT },
-                onBack = { sheetItem = null },
-                onPlayBook = { b, startAt -> playBook(b, startAt) },
-                onOpenBook = { b -> openBook(b) },
-                onOpenSeries = { s -> sheetItem = null; nav.navigate("series/$s") },
-                onOpenAuthor = { name ->
-                    sheetItem = null
-                    nav.navigate("author/${android.net.Uri.encode(name)}")
-                },
-                onOpenRecommendation = { book ->
-                    selectedRecommendation = book
-                    sheetItem = null
-                    nav.navigate("recommendation")
-                },
-            )
+            ShelfTheme("black", ACCENT_MATCH_BOOK, bookAccent = Fukuro.colors.accent) {
+                PlayerScreen(
+                    vm, controller,
+                    itemId = sheetItem?.takeIf { it != SHEET_CURRENT },
+                    onBack = { sheetItem = null },
+                    onPlayBook = { b, startAt -> playBook(b, startAt) },
+                    onOpenBook = { b -> openBook(b) },
+                    onOpenSeries = { s -> sheetItem = null; nav.navigate("series/$s") },
+                    onOpenAuthor = { name ->
+                        sheetItem = null
+                        nav.navigate("author/${android.net.Uri.encode(name)}")
+                    },
+                    onOpenRecommendation = { book ->
+                        selectedRecommendation = book
+                        sheetItem = null
+                        nav.navigate("recommendation")
+                    },
+                )
+            }
         }
 
         // Compose gives the most recently composed enabled BackHandler priority.

@@ -105,7 +105,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -314,23 +313,8 @@ fun PlayerScreen(
     val title = meta?.title ?: ""
     val author = meta?.authorName ?: ""
     val coverUrl = vm.coverModel(displayId)
-    // Blend into the player surface and normalize for whichever foreground the selected
-    // theme uses, so the light page remains readable without changing other consumers.
-    val artworkBackground =
-        rememberArtworkUiColor(
-            displayId,
-            state.coverRevision,
-            coverUrl,
-            Fukuro.colors.playerBase,
-            lightForeground = !Fukuro.colors.isDark,
-        )
-    // Pure black remains true black; regular light/dark themes use their own page base.
-    val playerBase = Fukuro.colors.playerBase
-    val playerBackground by androidx.compose.animation.animateColorAsState(
-        artworkBackground ?: playerBase,
-        animationSpec = tween(500),
-        label = "playerArtworkBackground",
-    )
+    val playerBase = Color.Black
+    val bottomShade = Color(0xFF141414)
     val seriesOfBook = state.series.firstOrNull { s -> s.books.any { b -> b.id == displayId } }
     val recommendationSeed = detail ?: libItem
     val playerListState = rememberLazyListState()
@@ -456,18 +440,21 @@ fun PlayerScreen(
                     topEnd = (dragPx / dismissPx * 28f).coerceIn(0f, 28f).dp
                 )
             )
-            .background(playerBase)
+            .background(Brush.verticalGradient(
+                0f to playerBase,
+                0.78f to playerBase,
+                1f to bottomShade,
+            ))
     ) {
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                val compactProgressColor = playerBackground
                 TopAppBar(
                     modifier = if (showCompactPlayer) {
                         Modifier.drawBehind {
                             drawRect(playerBase)
                             drawRect(
-                                compactProgressColor,
+                                Brush.verticalGradient(listOf(playerBase, bottomShade)),
                                 size = androidx.compose.ui.geometry.Size(size.width * bookFraction, size.height),
                             )
                         }
@@ -532,9 +519,7 @@ fun PlayerScreen(
                 )
             }
         ) { pad ->
-            // the list runs the full height, under the transparent top bar, so the
-            // artwork wash starts at the very top of the screen; the bar's height is
-            // held by a spacer inside the washed block instead.
+            // The list extends under the transparent top bar.
             LazyColumn(
                 Modifier.fillMaxSize(),
                 state = playerListState,
@@ -543,18 +528,6 @@ fun PlayerScreen(
                 item {
                     Column(
                         Modifier.fillMaxWidth()
-                            // the wash belongs to this block and scrolls with it: on the
-                            // page background it stayed put under the moving content and
-                            // read as parallax. Full strength behind the cover, letting
-                            // go into black by the end of the transport.
-                            .background(
-                                Brush.verticalGradient(
-                                    0f to playerBackground,
-                                    0.30f to lerp(playerBase, playerBackground, 0.62f),
-                                    0.62f to lerp(playerBase, playerBackground, 0.20f),
-                                    1f to playerBase,
-                                )
-                            )
                     ) {
                         Spacer(Modifier.height(pad.calculateTopPadding()))
                         if (showCoverBookProgress) {
@@ -650,8 +623,8 @@ fun PlayerScreen(
                                         val scrim = if (Fukuro.colors.isDark) Color.Black else Color.White
                                         Brush.verticalGradient(
                                             0f to Color.Transparent,
-                                            0.28f to Color.Transparent,
-                                            0.58f to scrim.copy(alpha = 0.62f),
+                                            0.60f to Color.Transparent,
+                                            0.82f to scrim.copy(alpha = 0.62f),
                                             1f to scrim.copy(alpha = 0.92f),
                                         )
                                     }
