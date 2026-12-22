@@ -54,6 +54,8 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.RemoveDone
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -88,6 +90,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -164,6 +168,8 @@ fun PlayerScreen(
     onOpenRecommendation: (BookRecommendation) -> Unit = {},
 ) {
     val state by vm.state.collectAsState()
+    val dlna by DlnaOutput.selected.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val skipBack by vm.store.skipBackFlow.collectAsState(initial = 10)
     val skipFwd by vm.store.skipForwardFlow.collectAsState(initial = 30)
     val trackScope by vm.store.trackScopeFlow.collectAsState(initial = "book")
@@ -328,6 +334,9 @@ fun PlayerScreen(
     val seriesOfBook = state.series.firstOrNull { s -> s.books.any { b -> b.id == displayId } }
     val recommendationSeed = detail ?: libItem
     val playerListState = rememberLazyListState()
+    var titleAboveBar by remember(displayId) { mutableStateOf(false) }
+    val showCompactPlayer = titleAboveBar || playerListState.firstVisibleItemIndex > 0
+    val titleBarLimit = with(LocalDensity.current) { 96.dp.toPx() }
     val shouldLoadSimilarBooks by remember(displayId) {
         derivedStateOf {
             playerListState.firstVisibleItemIndex > 0 ||
@@ -454,7 +463,17 @@ fun PlayerScreen(
             topBar = {
                 TopAppBar(
                     title = {
-                        seriesOfBook?.name?.takeIf { it.isNotBlank() }?.let { seriesName ->
+                        if (showCompactPlayer) {
+                            Column {
+                                Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, color = TxtPrimary)
+                                Text(
+                                    currentChapter?.title?.takeIf { it.isNotBlank() } ?: author,
+                                    style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, color = TxtSecondary,
+                                )
+                            }
+                        } else seriesOfBook?.name?.takeIf { it.isNotBlank() }?.let { seriesName ->
                             Text(
                                 seriesName,
                                 style = MaterialTheme.typography.titleSmall,
@@ -477,6 +496,24 @@ fun PlayerScreen(
                         }
                     },
                     actions = {
+                        if (showCompactPlayer && isCurrent) {
+                            IconButton(onClick = {
+                                controller?.let { it.seekTo((it.currentPosition - skipBack * 1000L).coerceAtLeast(0)) }
+                            }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Rounded.Replay10, "Back $skipBack seconds", tint = TxtPrimary)
+                            }
+                            IconButton(onClick = {
+                                if (isPlaying) controller?.pause() else controller?.play()
+                            }, modifier = Modifier.size(36.dp)) {
+                                Icon(if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    if (isPlaying) "Pause" else "Play", tint = TxtPrimary)
+                            }
+                            IconButton(onClick = {
+                                controller?.let { it.seekTo(it.currentPosition + skipFwd * 1000L) }
+                            }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Rounded.Forward30, "Forward $skipFwd seconds", tint = TxtPrimary)
+                            }
+                        }
                         IconButton(onClick = { menuOpen = true }) {
                             Icon(Icons.Rounded.MoreVert, "More", tint = TxtPrimary)
                         }
@@ -623,6 +660,9 @@ fun PlayerScreen(
                                     // the output control moved below the transport, so the
                                     // title keeps the full width to itself
                                     modifier = Modifier.fillMaxWidth()
+                                        .onGloballyPositioned {
+                                            titleAboveBar = it.positionInRoot().y + it.size.height <= titleBarLimit
+                                        }
                                         .basicMarquee(iterations = Int.MAX_VALUE),
                                 )
                                 if (author.isNotBlank()) {
@@ -728,7 +768,12 @@ fun PlayerScreen(
                                     // they get the same 48dp box: their contents then sit
                                     // the same distance in from either side
                                     TextButton(
-                                        onClick = { showSpeedDialog = true },
+                                        onClick = {
+                                            if (dlna != null) android.widget.Toast.makeText(
+                                                context, "DLNA playback uses normal speed", android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                            else showSpeedDialog = true
+                                        },
                                         modifier = Modifier.align(Alignment.CenterStart).size(48.dp),
                                         contentPadding = PaddingValues(0.dp),
                                         shape = FukuroButtonShape,
@@ -814,6 +859,7 @@ fun PlayerScreen(
                                 tint = TxtSecondary,
                                 labelColor = TxtSecondary,
                                 modifier = Modifier.weight(1f, fill = false),
+                                controller = controller,
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 FavoriteHeart(

@@ -27,6 +27,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +43,13 @@ import androidx.mediarouter.app.MediaRouteChooserDialog
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.framework.CastContext
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.guava.await
+import android.os.Bundle
 
 /**
  * The currently selected media route, kept live for as long as it is composed.
@@ -77,28 +86,74 @@ private fun rememberSelectedRoute(): MediaRouter.RouteInfo {
     return route
 }
 
-private fun openOutputPicker(context: android.content.Context) {
+private fun openDlnaPicker(context: android.content.Context, controller: MediaController?, scope: CoroutineScope) {
+    if (controller == null) return
+    val progress = android.app.AlertDialog.Builder(context)
+        .setMessage("Searching for DLNA devices on Wi-Fi…")
+        .setNegativeButton("Cancel", null).show()
+    val job = scope.launch {
+        val devices = runCatching { DlnaTransport.discover(context) }.getOrDefault(emptyList())
+        if (!progress.isShowing) return@launch
+        progress.dismiss()
+        if (devices.isEmpty()) {
+            android.app.AlertDialog.Builder(context)
+                .setMessage("No DLNA devices found. Check that the phone and speaker share the same network.")
+                .setPositiveButton("OK", null).show()
+            return@launch
+        }
+        android.app.AlertDialog.Builder(context).setTitle("DLNA devices")
+            .setItems(devices.map { it.name }.toTypedArray()) { _, index ->
+                val device = devices[index]
+                scope.launch {
+                    val result = runCatching {
+                        controller.sendCustomCommand(
+                            SessionCommand(PlayerService.CMD_DLNA_CONNECT, Bundle.EMPTY),
+                            Bundle().apply {
+                                putString("name", device.name)
+                                putString("url", device.controlUrl)
+                                putString("type", device.serviceType)
+                            },
+                        ).await()
+                    }.getOrNull()
+                    if (result?.resultCode != SessionResult.RESULT_SUCCESS) {
+                        android.widget.Toast.makeText(context, "Could not connect to DLNA device", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.setNegativeButton("Cancel", null).show()
+    }
+    progress.setOnDismissListener { job.cancel() }
+}
+
+private fun openOutputPicker(
+    context: android.content.Context, controller: MediaController?, scope: CoroutineScope,
+) {
+    val dlna = DlnaOutput.selected.value
+    if (dlna != null) {
+        android.app.AlertDialog.Builder(context).setTitle(dlna.name)
+            .setMessage("Disconnect DLNA and return to device audio?")
+            .setPositiveButton("Disconnect") { _, _ ->
+                controller?.sendCustomCommand(SessionCommand(PlayerService.CMD_DLNA_DISCONNECT, Bundle.EMPTY), Bundle.EMPTY)
+            }.setNegativeButton("Cancel", null).show()
+        return
+    }
     val cast = runCatching { CastContext.getSharedInstance(context) }.getOrNull()
     fun openDeviceOutput() {
         if (!SystemOutputSwitcherDialogController.showDialog(context)) {
             runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         }
     }
-    if (cast == null) {
-        openDeviceOutput()
-        return
-    }
-    val connected = cast.sessionManager.currentCastSession?.isConnected == true
+    val connected = cast?.sessionManager?.currentCastSession?.isConnected == true
     val options = if (connected) arrayOf("Disconnect Google Cast", "Device audio output")
-        else arrayOf("Google Cast (Wi-Fi)", "Device audio output")
+        else arrayOf("Google Cast (Wi-Fi)", "Device audio output", "DLNA speaker (Wi-Fi)")
     android.app.AlertDialog.Builder(context)
         .setTitle("Audio output")
         .setItems(options) { _, index ->
-            if (index == 1) openDeviceOutput()
-            else if (connected) cast.sessionManager.endCurrentSession(true)
+            if (index == 2) openDlnaPicker(context, controller, scope)
+            else if (index == 1) openDeviceOutput()
+            else if (connected) cast?.sessionManager?.endCurrentSession(true)
             else runCatching {
                 MediaRouteChooserDialog(context, R.style.FukuroCastDialogTheme).apply {
-                    setRouteSelector(requireNotNull(cast.mergedSelector))
+                    setRouteSelector(requireNotNull(cast?.mergedSelector))
                     show()
                 }
             }.onFailure {
@@ -135,19 +190,22 @@ fun PlaybackOutputButton(
     tint: Color,
     modifier: Modifier = Modifier,
     iconSize: Dp = 24.dp,
+    controller: MediaController? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val dlna by DlnaOutput.selected.collectAsState()
     val route = rememberSelectedRoute()
 
     IconButton(
-        onClick = { openOutputPicker(context) },
+        onClick = { openOutputPicker(context, controller, scope) },
         modifier = modifier,
     ) {
         Icon(
-            playbackOutputIcon(route),
-            contentDescription = "Listening on ${route.name}",
+            if (dlna != null) Icons.Rounded.Speaker else playbackOutputIcon(route),
+            contentDescription = "Listening on ${dlna?.name ?: route.name}",
             modifier = Modifier.size(iconSize),
-            tint = if (routeIsRemote(route)) Fukuro.colors.accent else tint,
+            tint = if (dlna != null || routeIsRemote(route)) Fukuro.colors.accent else tint,
         )
     }
 }
@@ -163,28 +221,31 @@ fun PlaybackOutputLabel(
     labelColor: Color,
     modifier: Modifier = Modifier,
     iconSize: Dp = 20.dp,
+    controller: MediaController? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val dlna by DlnaOutput.selected.collectAsState()
     val route = rememberSelectedRoute()
-    val remote = routeIsRemote(route)
+    val remote = dlna != null || routeIsRemote(route)
     val color = if (remote) Fukuro.colors.accent else labelColor
 
     Row(
         modifier
-            .clickable { openOutputPicker(context) }
+            .clickable { openOutputPicker(context, controller, scope) }
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
-            playbackOutputIcon(route),
+            if (dlna != null) Icons.Rounded.Speaker else playbackOutputIcon(route),
             // the label names the device; the icon carries the action
-            contentDescription = "Listening on ${route.name}. Change output",
+            contentDescription = "Listening on ${dlna?.name ?: route.name}. Change output",
             modifier = Modifier.size(iconSize),
             tint = if (remote) Fukuro.colors.accent else tint,
         )
         Text(
-            route.name.toString(),
+            dlna?.name ?: route.name.toString(),
             style = MaterialTheme.typography.labelMedium,
             color = color,
             maxLines = 1,

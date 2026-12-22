@@ -32,6 +32,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.cancel
+import android.os.SystemClock
 import java.util.UUID
 
 @UnstableApi
@@ -46,6 +51,8 @@ class PlayerService : MediaLibraryService() {
         const val CMD_SEEK_ABS = "SEEK_ABS" // arg: posSec within the whole book
         const val CMD_SKIP_CHAPTER = "SKIP_CHAPTER" // arg: dir (+1 next, -1 previous)
         const val CMD_RESTORE_LAST = "RESTORE_LAST"
+        const val CMD_DLNA_CONNECT = "DLNA_CONNECT"
+        const val CMD_DLNA_DISCONNECT = "DLNA_DISCONNECT"
         /**
          * How long onPlaybackResumption may take. Android's foreground-service window is
          * ~5s from the moment it starts us; staying under that is what keeps a slow or
@@ -61,6 +68,15 @@ class PlayerService : MediaLibraryService() {
 
     private lateinit var player: Player
     private var castRelay: CastAudioRelay? = null
+    private val dlnaEvents = Channel<Unit>(Channel.CONFLATED)
+    private val dlnaMutex = Mutex()
+    private var dlnaItem: String? = null
+    private var dlnaPosition = 0L
+    private var dlnaClock = 0L
+    private var dlnaPlaying = false
+    private var dlnaNeedsSeek = false
+    private var localVolume = 1f
+    private var localSpeed = 1f
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val systemArtwork by lazy { SystemMediaArtwork(this) }
@@ -136,6 +152,7 @@ class PlayerService : MediaLibraryService() {
             .setSeekForwardIncrementMs(30_000)
             .build()
         val relay = CastAudioRelay(applicationContext, api.http)
+        castRelay = relay
         player = try {
             val remote = RemoteCastPlayer.Builder(this)
                 .setMediaItemConverter(relay)
@@ -156,9 +173,37 @@ class PlayerService : MediaLibraryService() {
                 .also { castRelay = relay }
         } catch (_: Exception) {
             // Playback remains available on devices without Google Play services.
-            relay.close()
             localPlayer
         }
+
+        // The local player remains the book clock and handles chapter transitions.
+        // While a renderer is selected its audio is muted and transport changes are
+        // mirrored to the renderer in order.
+        scope.launch {
+            for (event in dlnaEvents) {
+                dlnaMutex.withLock {
+                    val renderer = DlnaOutput.selected.value ?: return@withLock
+                    try {
+                        syncDlna(renderer)
+                    } catch (_: Exception) {
+                        DlnaOutput.selected.value = null
+                        dlnaItem = null
+                        player.pause()
+                        player.volume = localVolume
+                        player.setPlaybackSpeed(localSpeed)
+                        ShelfApp.from(application).appScope.launch {
+                            runCatching { DlnaTransport.action(renderer, "Stop") }
+                        }
+                        android.widget.Toast.makeText(this@PlayerService, "DLNA playback disconnected", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        player.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (DlnaOutput.selected.value != null) dlnaEvents.trySend(Unit)
+            }
+        })
 
         // the session gets the scoped view, everything inside this service keeps using
         // the raw player (real per-file positions)
@@ -185,7 +230,9 @@ class PlayerService : MediaLibraryService() {
         }
         player.addListener(object : Player.Listener {
             override fun onPlaybackParametersChanged(params: androidx.media3.common.PlaybackParameters) {
-                scope.launch { store.setPlaybackSpeed(params.speed) }
+                if (DlnaOutput.selected.value != null) {
+                    if (params.speed != 1f) player.setPlaybackSpeed(1f)
+                } else scope.launch { store.setPlaybackSpeed(params.speed) }
             }
         })
 
@@ -841,6 +888,48 @@ class PlayerService : MediaLibraryService() {
         return idx to (within * 1000).toLong()
     }
 
+    private suspend fun syncDlna(renderer: DlnaRenderer) {
+        val item = player.currentMediaItem ?: return
+        val now = SystemClock.elapsedRealtime()
+        val position = player.currentPosition.coerceAtLeast(0)
+        val playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+        val changed = dlnaItem != item.mediaId
+        val expected = dlnaPosition + if (dlnaPlaying) now - dlnaClock else 0L
+        val seeked = kotlin.math.abs(position - expected) > 1800
+        if (changed) {
+            val uri = requireNotNull(castRelay).relayUri(item).toString()
+            val mime = item.localConfiguration?.mimeType ?: "audio/mp4"
+            val metadata = DlnaTransport.metadata(uri, item.mediaMetadata.title?.toString().orEmpty(), mime)
+            DlnaTransport.action(renderer, "SetAVTransportURI",
+                mapOf("CurrentURI" to uri, "CurrentURIMetaData" to metadata))
+            dlnaNeedsSeek = position > 0
+        } else if (seeked) {
+            dlnaNeedsSeek = true
+        }
+        if (playing) {
+            if (changed || !dlnaPlaying) DlnaTransport.action(renderer, "Play", mapOf("Speed" to "1"))
+            if (dlnaNeedsSeek) {
+                DlnaTransport.seek(renderer, position)
+                dlnaNeedsSeek = false
+            }
+        } else if (!changed && dlnaPlaying) {
+            DlnaTransport.action(renderer, "Pause")
+        }
+        dlnaItem = item.mediaId
+        dlnaPosition = position
+        dlnaClock = now
+        dlnaPlaying = playing
+    }
+
+    private suspend fun disconnectDlna() {
+        val renderer = DlnaOutput.selected.value ?: return
+        DlnaOutput.selected.value = null
+        dlnaItem = null
+        runCatching { DlnaTransport.action(renderer, "Stop") }
+        player.volume = localVolume
+        player.setPlaybackSpeed(localSpeed)
+    }
+
     inner class LibraryCallback : MediaLibrarySession.Callback {
 
         override fun onConnect(
@@ -856,6 +945,8 @@ class PlayerService : MediaLibraryService() {
                 .add(SessionCommand(CMD_SEEK_ABS, Bundle.EMPTY))
                 .add(SessionCommand(CMD_SKIP_CHAPTER, Bundle.EMPTY))
                 .add(SessionCommand(CMD_RESTORE_LAST, Bundle.EMPTY))
+                .add(SessionCommand(CMD_DLNA_CONNECT, Bundle.EMPTY))
+                .add(SessionCommand(CMD_DLNA_DISCONNECT, Bundle.EMPTY))
                 .build()
             // The XM5's left/right swipes are standard previous/next-track commands.
             // Fukuro has no meaningful track queue to expose: a book spans many source
@@ -875,6 +966,45 @@ class PlayerService : MediaLibraryService() {
             session: MediaSession, controller: MediaSession.ControllerInfo,
             customCommand: SessionCommand, args: Bundle
         ): ListenableFuture<SessionResult> {
+            if (customCommand.customAction == CMD_DLNA_CONNECT || customCommand.customAction == CMD_DLNA_DISCONNECT) {
+                if (controller.packageName != packageName) {
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                }
+                return scope.future {
+                    dlnaMutex.withLock {
+                        try {
+                            if (customCommand.customAction == CMD_DLNA_DISCONNECT) {
+                                disconnectDlna()
+                            } else {
+                                val name = args.getString("name").orEmpty()
+                                val url = args.getString("url").orEmpty()
+                                val type = args.getString("type").orEmpty()
+                                require(url.startsWith("http://") && type.startsWith("urn:schemas-upnp-org:service:AVTransport:"))
+                                require(player.currentMediaItem != null)
+                                disconnectDlna()
+                                localVolume = player.volume
+                                localSpeed = player.playbackParameters.speed
+                                player.volume = 0f
+                                dlnaItem = null
+                                dlnaPlaying = false
+                                dlnaNeedsSeek = false
+                                val renderer = DlnaRenderer(name, url, type)
+                                DlnaOutput.selected.value = renderer
+                                player.setPlaybackSpeed(1f)
+                                try {
+                                    syncDlna(renderer)
+                                } catch (e: Exception) {
+                                    disconnectDlna()
+                                    throw e
+                                }
+                            }
+                            SessionResult(SessionResult.RESULT_SUCCESS)
+                        } catch (_: Exception) {
+                            SessionResult(SessionResult.RESULT_ERROR_UNKNOWN)
+                        }
+                    }
+                }
+            }
             when (customCommand.customAction) {
                 CMD_RESTORE_LAST -> return scope.future {
                     // This command is sent only by the app UI after connecting to a fresh,
@@ -1139,6 +1269,14 @@ class PlayerService : MediaLibraryService() {
     override fun onDestroy() {
         flushListeningOnTeardown()
         saveProgressOnTeardown() // the player is about to be released; read it while it lives
+        DlnaOutput.selected.value?.let { renderer ->
+            DlnaOutput.selected.value = null
+            ShelfApp.from(application).appScope.launch {
+                runCatching { DlnaTransport.action(renderer, "Stop") }
+            }
+        }
+        dlnaEvents.close()
+        scope.cancel()
         session?.release()
         player.release()
         castRelay?.close()

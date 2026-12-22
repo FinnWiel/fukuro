@@ -64,13 +64,17 @@ internal class CastAudioRelay(private val context: Context, private val http: Ok
         return socket
     }
 
-    override fun toMediaQueueItem(mediaItem: MediaItem): MediaQueueItem {
+    fun relayUri(mediaItem: MediaItem): Uri {
         val uri = requireNotNull(mediaItem.localConfiguration).uri
         val socket = endpoint()
         val token = tokens.computeIfAbsent(uri.toString()) { UUID.randomUUID().toString() }
         sources[token] = uri
+        return Uri.parse("http://" + socket.inetAddress.hostAddress + ":" + socket.localPort + "/" + token)
+    }
+
+    override fun toMediaQueueItem(mediaItem: MediaItem): MediaQueueItem {
+        val relayUri = relayUri(mediaItem)
         originals[mediaItem.mediaId] = mediaItem
-        val relayUri = Uri.parse("http://" + socket.inetAddress.hostAddress + ":" + socket.localPort + "/" + token)
         val relayItem = mediaItem.buildUpon()
             .setUri(relayUri)
             .setMediaMetadata(mediaItem.mediaMetadata.buildUpon().setArtworkUri(null).build())

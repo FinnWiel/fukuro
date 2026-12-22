@@ -770,6 +770,7 @@ private fun MiniPlayer(
                         )
                     }
                     PlaybackOutputButton(
+                        controller = controller,
                         tint = onBarDim,
                         modifier = Modifier.size(38.dp),
                         iconSize = 22.dp,
