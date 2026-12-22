@@ -363,9 +363,11 @@ class Store(private val context: Context) {
 
     suspend fun cacheServerListeningStats(
         stats: ListeningStats,
-        sessions: List<ListeningSession>,
     ) = context.dataStore.edit { prefs ->
         prefs[K.SERVER_LISTENING_STATS] = statsJson.encodeToString(stats)
+    }
+
+    suspend fun cacheServerListeningSessions(sessions: List<ListeningSession>) = context.dataStore.edit { prefs ->
         prefs[K.SERVER_LISTENING_SESSIONS] = statsJson.encodeToString(sessions)
     }
 

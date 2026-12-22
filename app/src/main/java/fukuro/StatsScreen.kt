@@ -98,8 +98,6 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
     val completionDates by vm.store.completionDatesFlow.collectAsState(initial = emptyMap())
     val cachedServerStats by vm.store.serverListeningStatsFlow.collectAsState(initial = null)
     val cachedServerSessions by vm.store.serverListeningSessionsFlow.collectAsState(initial = emptyList())
-    var liveServerStats by remember { mutableStateOf<ListeningStats?>(null) }
-    var liveServerSessions by remember { mutableStateOf<List<ListeningSession>?>(null) }
     var loading by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
     var refreshRequest by remember { mutableStateOf(0) }
@@ -111,28 +109,36 @@ fun StatsScreen(vm: ShelfViewModel, onOpenBook: (String) -> Unit) {
             return@LaunchedEffect
         }
         while (true) {
-            loading = pullRefreshing || (liveServerStats == null && cachedServerStats == null)
+            loading = pullRefreshing || cachedServerStats == null
             loadFailed = false
             try {
                 val stats = vm.api.listeningStats()
-                // A wider history is needed for yearly author/series totals. Only five
-                // sessions are ever rendered in the Recent Sessions section below.
-                val sessions = vm.api.listeningSessions(1000)
-                liveServerStats = stats
-                liveServerSessions = sessions
-                vm.store.cacheServerListeningStats(stats, sessions)
+                vm.store.cacheServerListeningStats(stats)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 loadFailed = true
-            } finally {
-                loading = false
-                pullRefreshing = false
             }
+            // Session history is supplementary. A failure here must not hide the
+            // daily totals returned by the separate stats endpoint.
+            try {
+                val sessions = vm.api.listeningSessions(1000)
+                vm.store.cacheServerListeningSessions(sessions)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep the last cached session history.
+            }
+            loading = false
+            pullRefreshing = false
             delay(60_000)
         }
     }
 
-    val serverStats = liveServerStats ?: cachedServerStats
-    val serverSessions = liveServerSessions ?: cachedServerSessions
+    // The playback service can refresh the cache after an offline session sync
+    // while this screen is open.
+    val serverStats = cachedServerStats
+    val serverSessions = cachedServerSessions
 
     val allDays = remember(serverStats, localDays) {
         buildMap<String, Double> {

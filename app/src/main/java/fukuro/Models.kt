@@ -283,11 +283,8 @@ data class MeResponse(
 @Serializable
 data class ListeningStats(
     val totalTime: Double = 0.0,
-    val items: Map<String, ListeningItemStat> = emptyMap(),
     val days: Map<String, Double> = emptyMap(),
-    val dayOfWeek: Map<String, Double> = emptyMap(),
     val today: Double = 0.0,
-    val recentSessions: List<ListeningSession> = emptyList(),
 )
 
 @Serializable

@@ -15,7 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Box
@@ -676,6 +676,7 @@ fun PlayerScreen(
                                             if (isCurrent) seekAbsolute(position) else vm.setManualProgress(displayId, position)
                                             bookDragSec = null
                                         },
+                                        onScrubCancel = { bookDragSec = null },
                                     )
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text(fmtMs((bookShownSec * 1000).toLong()),
@@ -706,7 +707,8 @@ fun PlayerScreen(
                                         val position = spanStart + f * spanLen
                                         if (isCurrent) seekAbsolute(position) else vm.setManualProgress(displayId, position)
                                         dragSec = null
-                                    }
+                                    },
+                                    onScrubCancel = { dragSec = null },
                                 )
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(fmtMs((shownSec * 1000).toLong()),
@@ -1215,12 +1217,16 @@ private fun Scrubber(
     accent: Color,
     onScrub: (Float) -> Unit,
     onScrubEnd: (Float) -> Unit,
+    onScrubCancel: () -> Unit,
 ) {
     var widthPx by remember { mutableIntStateOf(1) }
     var localFrac by remember { mutableStateOf<Float?>(null) }
     val shown = (localFrac ?: fraction).coerceIn(0f, 1f)
     val dot = 11.dp
     val dotPx = with(LocalDensity.current) { dot.toPx() }
+    val scrub by rememberUpdatedState(onScrub)
+    val finishScrub by rememberUpdatedState(onScrubEnd)
+    val cancelScrub by rememberUpdatedState(onScrubCancel)
 
     Box(
         Modifier
@@ -1228,29 +1234,35 @@ private fun Scrubber(
             .height(26.dp)
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
             .then(
-                if (!enabled) Modifier else Modifier.pointerInput(Unit) {
+                if (!enabled) Modifier else Modifier.pointerInput(enabled) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-
                         fun update(x: Float) {
-                            val f = (x / size.width).coerceIn(0f, 1f)
+                            val f = (x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                             localFrac = f
-                            onScrub(f)
+                            scrub(f)
                         }
-
-                        var change = awaitHorizontalTouchSlopOrCancellation(down.id) { c, _ ->
-                            c.consume()
-                            update(c.position.x)
-                        } ?: return@awaitEachGesture
-                        update(change.position.x)
-                        while (change.pressed) {
-                            val event = awaitPointerEvent()
-                            change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            change.consume()
-                            update(change.position.x)
+                        // Claim the gesture on touch down so player swipes cannot take it
+                        // while the finger is still within the horizontal touch slop.
+                        down.consume()
+                        update(down.position.x)
+                        var finished = false
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                change.consume()
+                                update(change.position.x)
+                                if (!change.pressed) {
+                                    finished = true
+                                    localFrac?.let(finishScrub)
+                                    break
+                                }
+                            }
+                        } finally {
+                            localFrac = null
+                            if (!finished) cancelScrub()
                         }
-                        localFrac?.let(onScrubEnd)
-                        localFrac = null
                     }
                 }
             ),

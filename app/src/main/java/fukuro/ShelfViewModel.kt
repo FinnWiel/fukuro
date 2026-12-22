@@ -345,8 +345,10 @@ class ShelfViewModel(app: Application) : AndroidViewModel(app) {
                     // the connection just came back: hand over anything listened to without it
                     if (ok && wasOffline) {
                         pushLocalProgress(progress)
-                        runCatching { api.syncListeningSessions() }
                     }
+                    // Retry pending sessions after transient upload failures even
+                    // when the server stayed reachable throughout.
+                    if (ok) runCatching { api.syncListeningSessions() }
                 }
             }
         }

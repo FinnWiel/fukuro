@@ -1,6 +1,8 @@
 package fukuro
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -259,7 +261,13 @@ class AbsApi(private val store: Store) {
      * so sending the full cumulative session is retry-safe and historical sessions only
      * contribute the difference once.
      */
-    suspend fun syncListeningSessions() {
+    private val listeningSyncMutex = Mutex()
+
+    suspend fun syncListeningSessions() = listeningSyncMutex.withLock {
+        syncListeningSessionsLocked()
+    }
+
+    private suspend fun syncListeningSessionsLocked() {
         val pending = store.listeningSessionsForSync().filter {
             !LocalLibrary.isLocal(it.itemId) && it.timeListening > it.syncedTimeListening + 0.01
         }
@@ -274,6 +282,7 @@ class AbsApi(private val store: Store) {
         } else emptyMap()
 
         val localProgress = store.localProgress()
+        val acknowledged = mutableMapOf<String, Double>()
         // Keep each request comfortably below ABS/Express's JSON body limit. Historical
         // queues can contain 200 sessions, while the official clients also batch them.
         pending.chunked(25).forEach { batch ->
@@ -330,14 +339,17 @@ class AbsApi(private val store: Store) {
             val response = json.decodeFromString<SyncLocalSessionsResponse>(
                 raw("POST", "/api/session/local-all", body)
             )
-            val acknowledged = response.results.filter { it.success }.mapNotNull { result ->
+            acknowledged += response.results.filter { it.success }.mapNotNull { result ->
                 sent[result.id]?.let { result.id to it }
             }.toMap()
-            store.markListeningSessionsSynced(acknowledged)
         }
-        runCatching {
-            store.cacheServerListeningStats(listeningStats(), listeningSessions(1000))
-        }
+        if (acknowledged.isEmpty()) return
+        // Keep local totals until the server totals have been fetched and cached.
+        // A retry uses the same session IDs if the refresh fails.
+        store.cacheServerListeningStats(listeningStats())
+        store.markListeningSessionsSynced(acknowledged)
+        val sessions = runCatching { listeningSessions(1000) }.getOrNull()
+        if (sessions != null) store.cacheServerListeningSessions(sessions)
     }
 
     suspend fun updateProgress(itemId: String, currentTime: Double, duration: Double) {
