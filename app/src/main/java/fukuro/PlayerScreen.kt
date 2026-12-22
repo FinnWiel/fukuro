@@ -461,7 +461,17 @@ fun PlayerScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
+                val compactProgressColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
                 TopAppBar(
+                    modifier = if (showCompactPlayer) {
+                        Modifier.drawBehind {
+                            drawRect(playerBase)
+                            drawRect(
+                                compactProgressColor,
+                                size = androidx.compose.ui.geometry.Size(size.width * bookFraction, size.height),
+                            )
+                        }
+                    } else Modifier,
                     title = {
                         if (showCompactPlayer) {
                             Column {
