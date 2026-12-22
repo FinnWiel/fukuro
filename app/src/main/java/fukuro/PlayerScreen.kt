@@ -461,7 +461,7 @@ fun PlayerScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                val compactProgressColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                val compactProgressColor = playerBackground
                 TopAppBar(
                     modifier = if (showCompactPlayer) {
                         Modifier.drawBehind {
